@@ -38,7 +38,8 @@ namespace Emby.GPodderSync
             public string Name;
             public string Episode;
             public int Position;
-            public int Total;
+            public bool ToEnd;      // played to the end: the position is the episode's length
+            public int Total;       // 0 when Emby doesn't know the length; resolved from the feeds when sending
             public DateTime EventTimeUtc;
         }
 
@@ -103,23 +104,17 @@ namespace Emby.GPodderSync
 
                 var now = DateTime.UtcNow;   // when the event happened; sent as the action's timestamp
                 var total = (int)((e.Item.RunTimeTicks ?? 0) / TimeSpan.TicksPerSecond);
-                if (total <= 0)
-                {
-                    // Emby doesn't probe remote audio until it is played: use the feed's duration or the server's length.
-                    total = FeedIndex.TotalOf(episode);
-                }
 
-                // A resume position wins (also when re-listening to an episode already marked played); a finished episode
-                // has none and is sent as played to the end.
-                var position = (int)(e.UserData.PlaybackPositionTicks / TimeSpan.TicksPerSecond);
-                if (position <= 0 && e.UserData.Played)
+                // Marking played means "to the end", whatever resume position is left. Otherwise a resume position wins
+                // (also when re-listening to an episode already marked played); a finished episode has none and is sent as
+                // played to the end.
+                var toEnd = e.UserData.Played
+                    && (reason == UserDataSaveReason.TogglePlayed || e.UserData.PlaybackPositionTicks <= 0);
+                var position = toEnd ? 0 : (int)(e.UserData.PlaybackPositionTicks / TimeSpan.TicksPerSecond);
+                if (!toEnd && position <= 0)
                 {
-                    position = total;
-                }
-                if (total <= 0 || position <= 0)
-                {
-                    // Unknown length, or marked unplayed (gpodder clients can't clear progress either): nothing to send.
-                    _log.Debug("nothing to send for '{0}' (position {1}s of {2}s)", e.Item.Name, position, total);
+                    // Marked unplayed (gpodder clients can't clear progress either): nothing to send.
+                    _log.Debug("nothing to send for '{0}' (position {1}s)", e.Item.Name, position);
                     return;
                 }
 
@@ -132,7 +127,7 @@ namespace Emby.GPodderSync
                 }
 
                 _lastSent[episode] = now;
-                Enqueue(new PendingSend { Cfg = cfg, Name = e.Item.Name, Episode = episode, Position = position, Total = total, EventTimeUtc = now });
+                Enqueue(new PendingSend { Cfg = cfg, Name = e.Item.Name, Episode = episode, Position = position, ToEnd = toEnd, Total = total, EventTimeUtc = now });
             }
             catch (Exception ex)
             {
@@ -214,8 +209,18 @@ namespace Emby.GPodderSync
                     return true;
                 }
 
-                await client.PostPlayAsync(feed, s.Episode, s.Position, s.Total, s.EventTimeUtc, CancellationToken.None).ConfigureAwait(false);
-                _log.Info("sent '{0}' at {1}s of {2}s", s.Name, s.Position, s.Total);
+                // Emby doesn't probe remote audio until it is played (an episode marked played without listening has no
+                // length): use the feed's duration or the server's length, now that the feeds have been read.
+                var total = s.Total > 0 ? s.Total : FeedIndex.TotalOf(s.Episode);
+                var position = s.ToEnd ? total : s.Position;
+                if (total <= 0 || position <= 0)
+                {
+                    _log.Info("length of '{0}' is unknown (not probed by Emby, no duration in the feed); not sent.", s.Name);
+                    return true;
+                }
+
+                await client.PostPlayAsync(feed, s.Episode, position, total, s.EventTimeUtc, CancellationToken.None).ConfigureAwait(false);
+                _log.Info("sent '{0}' at {1}s of {2}s", s.Name, position, total);
                 return true;
             }
             catch (Exception ex)
